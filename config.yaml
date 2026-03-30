@@ -1,0 +1,15 @@
+gateways:
+  local:
+    connection:
+      type: postgres
+      host: localhost
+      port: 5432
+      database: sqlmesh_tpch
+      user: arthursherman
+      password: ""
+
+default_gateway: local
+
+model_defaults:
+  dialect: postgres
+  start: "2024-01-01"
