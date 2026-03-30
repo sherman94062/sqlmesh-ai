@@ -10,18 +10,48 @@ def demo_plan_diff(project_path: str = ".") -> dict:
     """Show what sqlmesh plan produces — diffs, changed models, unchanged models."""
     ctx = get_context(project_path)
 
+    # Track the steps being executed behind the scenes
+    steps = []
+
+    steps.append({
+        "call": 'ctx = Context(paths=".")',
+        "description": "Load the SQLMesh project — parses all model files, resolves dependencies, connects to PostgreSQL",
+    })
+
+    steps.append({
+        "call": 'plan = ctx.plan(environment="prod", no_prompts=True, skip_backfill=True)',
+        "description": (
+            "Create a plan for the 'prod' environment. SQLMesh compares every model's "
+            "current SQL definition against the deployed snapshot. no_prompts=True "
+            "suppresses interactive confirmation. skip_backfill=True means we're only "
+            "inspecting — not executing."
+        ),
+    })
+
     import logging
     logging.getLogger("sqlmesh").setLevel(logging.ERROR)
     try:
         plan = ctx.plan(environment="prod", no_prompts=True, skip_backfill=True)
     except Exception as e:
-        return {"has_changes": False, "note": str(e)}
+        return {"has_changes": False, "note": str(e), "steps": steps}
     finally:
         logging.getLogger("sqlmesh").setLevel(logging.WARNING)
 
+    steps.append({
+        "call": "plan.context_diff.has_changes",
+        "description": f"Check if any models differ from the deployed state → {plan.context_diff.has_changes}",
+    })
+
     if not plan.context_diff.has_changes:
-        # Show what a clean plan looks like
         info = introspect_project(project_path)
+        steps.append({
+            "call": "# Result: no changes",
+            "description": (
+                f"All {info['model_count']} models match deployed state. "
+                "SQLMesh will skip execution entirely. Compare to dbt, which would "
+                "rebuild every selected model regardless."
+            ),
+        })
         return {
             "has_changes": False,
             "model_count": info["model_count"],
@@ -29,25 +59,43 @@ def demo_plan_diff(project_path: str = ".") -> dict:
                 "No changes detected. All models match the deployed state. "
                 "SQLMesh skips execution entirely — dbt would still run every model."
             ),
+            "steps": steps,
         }
 
     added = [_clean_fqn(str(s)) for s in plan.context_diff.added]
     removed = [_clean_fqn(str(s)) for s in plan.context_diff.removed_snapshots.keys()]
 
+    if added:
+        steps.append({
+            "call": "plan.context_diff.added",
+            "description": f"New models not yet deployed: {', '.join(added)}",
+        })
+    if removed:
+        steps.append({
+            "call": "plan.context_diff.removed_snapshots",
+            "description": f"Models that will be removed: {', '.join(removed)}",
+        })
+
     diffs = {}
     for name in plan.context_diff.modified_snapshots:
+        clean_name = _clean_fqn(str(name))
         try:
             text = plan.context_diff.text_diff(name)
             if text:
-                diffs[_clean_fqn(str(name))] = text
+                diffs[clean_name] = text
+                steps.append({
+                    "call": f'plan.context_diff.text_diff("{clean_name}")',
+                    "description": f"Generate unified diff for {clean_name} — shows exactly what SQL changed",
+                })
         except Exception:
-            diffs[_clean_fqn(str(name))] = "(diff unavailable)"
+            diffs[clean_name] = "(diff unavailable)"
 
     return {
         "has_changes": True,
         "added": added,
         "removed": removed,
         "modified": diffs,
+        "steps": steps,
     }
 
 
@@ -80,7 +128,6 @@ def demo_virtual_environments(project_path: str = ".") -> dict:
         env_names = ["(could not read environments)"]
 
     # Show what the physical layer looks like
-    # Get a sample snapshot to show the hash-based physical table
     physical_tables = []
     for fqn, model in list(ctx.models.items())[:5]:
         fqn_str = str(fqn)
@@ -95,9 +142,42 @@ def demo_virtual_environments(project_path: str = ".") -> dict:
                 })
                 break
 
+    # Query actual schema usage from PostgreSQL
+    schema_info = []
+    try:
+        df = ctx.fetchdf("""
+            SELECT s.schemaname AS schema_name, s.type, COUNT(*) AS object_count
+            FROM (
+                SELECT schemaname, 'table' AS type FROM pg_tables
+                WHERE schemaname IN ('public','sqlmesh','sqlmesh__tpch','tpch','tpch__dev')
+                UNION ALL
+                SELECT schemaname, 'view' FROM pg_views
+                WHERE schemaname IN ('public','sqlmesh','sqlmesh__tpch','tpch','tpch__dev')
+            ) s
+            GROUP BY s.schemaname, s.type
+            ORDER BY s.schemaname, s.type
+        """)
+        schema_info = df.to_dict("records")
+    except Exception:
+        pass
+
+    # Get sqlmesh metadata table names
+    metadata_tables = []
+    try:
+        df = ctx.fetchdf("""
+            SELECT tablename FROM pg_tables
+            WHERE schemaname = 'sqlmesh'
+            ORDER BY tablename
+        """)
+        metadata_tables = df["tablename"].tolist()
+    except Exception:
+        pass
+
     return {
         "environments": env_names,
         "physical_tables": physical_tables,
+        "schema_info": schema_info,
+        "metadata_tables": metadata_tables,
     }
 
 

@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import pandas as pd
 import streamlit as st
 
 from agent.introspection import get_context, introspect_project, format_context_for_llm
@@ -17,24 +18,50 @@ from agent.features_demo import (
     demo_plan_diff, demo_column_lineage, demo_virtual_environments,
     demo_incremental, demo_python_model, demo_change_categories,
 )
+from agent.question_suggester import suggest_questions
 
 st.set_page_config(page_title="SQLMesh AI Assistant", layout="wide")
-st.title("SQLMesh AI Assistant")
 
-# --- Sidebar: Project Overview ---
+# --- Enable LLM debug by default ---
+if "llm_debug_init" not in st.session_state:
+    set_debug(True)
+    st.session_state.llm_debug_init = True
+
+# --- Page definitions with descriptions ---
+PAGES = {
+    "Architecture": "How the system is built — data pipeline, AI components, and data quality",
+    "SQLMesh Features": "Interactive demos of what makes SQLMesh different from dbt",
+    "Ask a Question": "Ask questions in plain English — AI converts them to SQL and runs them",
+    "Plan Explorer": "See what sqlmesh plan will change and get an AI-powered impact analysis",
+    "Lineage Explorer": "Trace any column back to its source — model and column-level lineage",
+    "Model Generator": "Describe a new model in English and AI generates the SQLMesh SQL file",
+}
+
+# --- Sidebar Navigation ---
 with st.sidebar:
-    st.header("Project Overview")
+    st.title("SQLMesh AI")
+    st.caption("PostgreSQL (localhost)")
+
+    page = st.radio(
+        "Navigate",
+        list(PAGES.keys()),
+        captions=list(PAGES.values()),
+        label_visibility="collapsed",
+    )
+
+    st.divider()
+
+    # Project stats
     try:
         info = introspect_project()
-        st.metric("Models", info["model_count"])
+        col1, col2 = st.columns(2)
+        col1.metric("Models", info["model_count"])
         total_cols = sum(len(m["columns"]) for m in info["models"])
-        st.metric("Total Columns", total_cols)
-        st.caption("PostgreSQL (localhost)")
+        col2.metric("Columns", total_cols)
 
-        with st.expander("Models", expanded=False):
+        with st.expander("Model list"):
             for m in info["models"]:
-                kind = m["kind"]
-                st.markdown(f"**{m['name']}** `{kind}`")
+                st.markdown(f"**{m['name']}** `{m['kind']}`")
                 if m["description"]:
                     st.caption(m["description"])
     except Exception as e:
@@ -42,44 +69,40 @@ with st.sidebar:
         st.stop()
 
     st.divider()
-    debug_on = st.toggle("LLM Debug Logging", value=is_debug())
-    set_debug(debug_on)
-    if debug_on:
-        st.caption("LLM calls will be logged to the terminal")
+    st.caption("LLM debug logging is enabled. All Claude API calls "
+               "are logged to the terminal with full prompts, tokens, and timing.")
 
-# --- Tabs ---
-tab_arch, tab_features, tab_ask, tab_plan, tab_lineage, tab_generate = st.tabs(
-    ["Architecture", "SQLMesh Features", "Ask a Question", "Plan Explorer", "Lineage Explorer", "Model Generator"]
-)
 
-# --- Tab 0: Architecture ---
-with tab_arch:
-    st.subheader("System Architecture")
+# =====================================================================
+# PAGES
+# =====================================================================
 
-    st.markdown("""
-This application combines **SQLMesh** (a SQL transformation framework) with **Claude AI**
-to create an intelligent data assistant. Here's how the pieces fit together.
-""")
+# --- Architecture ---
+if page == "Architecture":
+    st.header("System Architecture")
+    st.info("A visual overview of how this application is built — from raw CSV files "
+            "through the SQLMesh transformation pipeline into PostgreSQL, and how the "
+            "AI agent layer sits on top to provide natural language access, lineage "
+            "tracing, and automated model generation.")
 
-    # --- Data Pipeline ---
-    st.markdown("### Data Pipeline")
+    st.subheader("Data Pipeline")
     st.markdown("""
 Raw CSV files flow through three transformation layers managed by SQLMesh,
 then get materialized into PostgreSQL.
 """)
 
     st.code("""
-    CSV Seeds                  Staging (VIEWs)              Marts (TABLEs)
-    ─────────                  ───────────────              ──────────────
-    region.csv      ──►  seed_region     ──►  stg_region  ─┐
-    nation.csv      ──►  seed_nation     ──►  stg_nations ─┤ (joins region)
-                                                            │
-    customer.csv    ──►  seed_customers  ──►  stg_customers┤
-                                                            ├──► revenue_by_segment
-    orders.csv      ──►  seed_orders     ──►  stg_orders  ─┤
-                                                            ├──► orders_by_region
-    lineitem.csv    ──►  seed_lineitem   ──►  stg_lineitem─┤
-                                                            └──► customer_lifetime_value
+  CSV Seeds                Staging (VIEWs)            Marts (TABLEs)
+  ─────────                ───────────────            ──────────────
+  region.csv    ──► seed_region    ──► stg_region   ─┐
+  nation.csv    ──► seed_nation    ──► stg_nations  ─┤ (joins region)
+                                                     │
+  customer.csv  ──► seed_customers ──► stg_customers─┤
+                                                     ├──► revenue_by_segment
+  orders.csv    ──► seed_orders    ──► stg_orders   ─┤
+                                                     ├──► orders_by_region
+  lineitem.csv  ──► seed_lineitem  ──► stg_lineitem ─┤
+                                                     └──► customer_lifetime_value
     """, language=None)
 
     st.markdown("""
@@ -96,8 +119,7 @@ definitions against what's deployed. Only changed models (and their downstream d
 are recomputed. Unchanged models are skipped entirely — no wasted compute.
 """)
 
-    # --- AI Architecture ---
-    st.markdown("### AI Architecture")
+    st.subheader("AI Architecture")
     st.markdown("""
 The AI agent sits on top of SQLMesh's Python API. It never accesses the database
 directly for metadata — everything flows through the `Context` object.
@@ -142,7 +164,7 @@ directly for metadata — everything flows through the `Context` object.
     └──────────────────────────────────────────────────────────────┘
     """, language=None)
 
-    st.markdown("### What each component does")
+    st.subheader("What each component does")
 
     col1, col2 = st.columns(2)
 
@@ -166,10 +188,10 @@ directly for metadata — everything flows through the `Context` object.
 - **`lineage.py`** — Column tracing (no LLM) + model lineage explanation (LLM)
 - **`plan_explainer.py`** — Runs `sqlmesh plan`, sends diffs to Claude for plain-English explanation
 - **`model_generator.py`** — Sends schema + description to Claude, gets back a complete `.sql` model file
-- **`llm_logger.py`** — Transparent logging of all LLM calls (toggle with sidebar switch)
+- **`llm_logger.py`** — Transparent logging of all LLM calls (prompts, tokens, timing)
 """)
 
-    st.markdown("### Data Quality")
+    st.subheader("Data Quality")
     st.markdown("""
 Every `sqlmesh plan --auto-apply` runs audits automatically. If an audit fails,
 the plan is rolled back — bad data never reaches the mart tables.
@@ -183,50 +205,85 @@ the plan is rolled back — bad data never reaches the mart tables.
 """)
 
 
-# --- Tab: SQLMesh Features ---
-with tab_features:
-    st.subheader("SQLMesh Features Showcase")
-    st.markdown("Interactive demos of the features that differentiate SQLMesh from dbt. "
-                "Each section is something you can walk through in a technical interview.")
+# --- SQLMesh Features ---
+elif page == "SQLMesh Features":
+    st.header("SQLMesh Features Showcase")
+    st.info("Interactive, runnable demos of the six features that differentiate SQLMesh "
+            "from dbt. Each section includes an explanation, a live demo button, and a "
+            "dbt comparison — designed to be walked through in a technical interview. "
+            "Click any button to see real SQLMesh API calls execute against your PostgreSQL database.")
 
     # --- Feature 1: Plan/Apply ---
-    with st.expander("1. Plan/Apply with Diffs", expanded=False):
-        st.info("**dbt** just runs transformations blindly. **SQLMesh** shows you exactly "
-                "what will change before applying — like `terraform plan` for data.")
+    st.subheader("1. Plan/Apply with Diffs")
+    st.info("**dbt** just runs transformations blindly. **SQLMesh** shows you exactly "
+            "what will change before applying — like `terraform plan` for data.")
 
-        st.markdown("""
-**How it works:**
-- `sqlmesh plan` compares your current model SQL against what's deployed
-- It shows a diff for every changed model
-- It identifies which downstream models are affected
-- Nothing executes until you approve
+    st.markdown("""
+**The problem with dbt's approach:**
+When you run `dbt run`, every model in your project (or selection) is rebuilt immediately.
+There's no preview, no diff, no confirmation step. If your change has an unintended
+side effect — a broken JOIN, a dropped column that downstream models depend on — you
+find out *after* the damage is done, often in production.
 
-**Why this matters:** In production, you want to know the blast radius of a change
-*before* it runs. SQLMesh gives you that. dbt does not.
+**How SQLMesh solves this:**
+- **`sqlmesh plan`** compares your current model SQL against what's already deployed
+- It generates a **unified diff** for every changed model — just like `git diff`, but for SQL transformations
+- It identifies which downstream models are **directly** vs **indirectly** affected
+- It classifies each change as **breaking** or **non-breaking** (see section 6 below)
+- **Nothing executes until you explicitly approve** — you can review the full blast radius first
+
+**The workflow:**
+```
+Edit model SQL  →  sqlmesh plan  →  Review diffs  →  Approve  →  Only changed models execute
+```
+
+Compare this to dbt:
+```
+Edit model SQL  →  dbt run  →  Everything rebuilds  →  Hope nothing broke
+```
+
+**Why this matters at scale:** A data platform with hundreds of models and multiple
+contributors needs guardrails. The plan/apply pattern prevents cascading failures,
+reduces wasted compute (unchanged models are skipped entirely), and gives data engineers
+the same confidence that infrastructure engineers get from `terraform plan`.
 """)
 
-        if st.button("Run Plan Diff Demo", key="demo_plan"):
-            with st.spinner("Running sqlmesh plan..."):
-                result = demo_plan_diff()
-            if not result["has_changes"]:
-                st.success(result.get("note", "No changes."))
-                if "model_count" in result:
-                    st.metric("Models checked", result["model_count"])
-            else:
-                if result.get("added"):
-                    st.success(f"New models: {', '.join(result['added'])}")
-                if result.get("removed"):
-                    st.warning(f"Removed: {', '.join(result['removed'])}")
-                for name, diff in result.get("modified", {}).items():
-                    st.markdown(f"**{name}**")
-                    st.code(diff, language="diff")
+    if st.button("Run Plan Diff Demo", key="demo_plan"):
+        with st.spinner("Running sqlmesh plan..."):
+            result = demo_plan_diff()
+
+        # Show what happened behind the scenes
+        if result.get("steps"):
+            st.markdown("#### Behind the Scenes")
+            st.markdown("Here are the SQLMesh Python API calls that were executed:")
+            for i, step in enumerate(result["steps"], 1):
+                st.code(step["call"], language="python")
+                st.caption(f"Step {i}: {step['description']}")
+
+        st.markdown("---")
+        st.markdown("#### Result")
+
+        if not result["has_changes"]:
+            st.success(result.get("note", "No changes."))
+            if "model_count" in result:
+                st.metric("Models checked", result["model_count"])
+        else:
+            if result.get("added"):
+                st.success(f"New models: {', '.join(result['added'])}")
+            if result.get("removed"):
+                st.warning(f"Removed: {', '.join(result['removed'])}")
+            for name, diff in result.get("modified", {}).items():
+                st.markdown(f"**{name}**")
+                st.code(diff, language="diff")
+
+    st.divider()
 
     # --- Feature 2: Column-Level Lineage ---
-    with st.expander("2. Column-Level Lineage (Free, Built-In)", expanded=False):
-        st.info("**dbt** requires paid Cloud ($$) for column-level lineage. "
-                "**SQLMesh** parses your SQL and traces every column for free.")
+    st.subheader("2. Column-Level Lineage (Free, Built-In)")
+    st.info("**dbt** requires paid Cloud ($$) for column-level lineage. "
+            "**SQLMesh** parses your SQL and traces every column for free.")
 
-        st.markdown("""
+    st.markdown("""
 **How it works:**
 - SQLMesh parses the SQL AST of every model
 - For any column in any model, it can trace back to the exact source columns
@@ -236,49 +293,51 @@ with tab_features:
 number come from?" Column lineage answers that instantly.
 """)
 
-        if st.button("Trace Columns in customer_lifetime_value", key="demo_lineage"):
-            with st.spinner("Tracing lineage..."):
-                result = demo_column_lineage()
+    if st.button("Trace Columns in customer_lifetime_value", key="demo_lineage"):
+        with st.spinner("Tracing lineage..."):
+            result = demo_column_lineage()
 
-            col1, col2 = st.columns(2)
-            with col1:
-                st.markdown("**`total_revenue`** comes from:")
-                primary = result["primary"]
-                if primary.get("upstream"):
-                    for model, cols in primary["upstream"].items():
-                        st.markdown(f"- `{model}`: {', '.join(cols)}")
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("**`total_revenue`** comes from:")
+            primary = result["primary"]
+            if primary.get("upstream"):
+                for model, cols in primary["upstream"].items():
+                    st.markdown(f"- `{model}`: {', '.join(cols)}")
+            else:
+                st.caption("(source column)")
+
+        with col2:
+            st.markdown("**`region_name`** comes from:")
+            secondary = result["secondary"]
+            if secondary.get("upstream"):
+                for model, cols in secondary["upstream"].items():
+                    st.markdown(f"- `{model}`: {', '.join(cols)}")
+            else:
+                st.caption("(source column)")
+
+        st.caption("Computed by SQL parsing alone — zero LLM calls, zero cost.")
+
+        with st.expander("Full model dependency graph"):
+            graph = result["model_graph"]
+            for m, deps in sorted(graph.items()):
+                if deps:
+                    st.text(f"{m} <- {', '.join(deps)}")
                 else:
-                    st.caption("(source column)")
+                    st.text(f"{m} (source)")
 
-            with col2:
-                st.markdown("**`region_name`** comes from:")
-                secondary = result["secondary"]
-                if secondary.get("upstream"):
-                    for model, cols in secondary["upstream"].items():
-                        st.markdown(f"- `{model}`: {', '.join(cols)}")
-                else:
-                    st.caption("(source column)")
-
-            st.caption("Computed by SQL parsing alone — zero LLM calls, zero cost.")
-
-            with st.expander("Full model dependency graph"):
-                graph = result["model_graph"]
-                for m, deps in sorted(graph.items()):
-                    if deps:
-                        st.text(f"{m} <- {', '.join(deps)}")
-                    else:
-                        st.text(f"{m} (source)")
+    st.divider()
 
     # --- Feature 3: Virtual Environments ---
-    with st.expander("3. Virtual Environments (Zero-Copy)", expanded=False):
-        st.info("**dbt** uses git branches + full rebuilds per environment. "
-                "**SQLMesh** environments are virtual — promoting dev to prod is just a pointer swap.")
+    st.subheader("3. Virtual Environments (Zero-Copy)")
+    st.info("**dbt** uses git branches + full rebuilds per environment. "
+            "**SQLMesh** environments are virtual — promoting dev to prod is just a pointer swap.")
 
-        st.markdown("""
+    st.markdown("""
 **How it works:**
 - SQLMesh stores model outputs in **physical snapshot tables** with hash suffixes
 - Each environment (dev, staging, prod) is a set of **views** pointing to snapshots
-- Promoting from dev → prod just updates which snapshots the prod views point to
+- Promoting from dev to prod just updates which snapshots the prod views point to
 - **No data is copied or recomputed**
 
 **Why this matters:** Environment promotion in dbt means re-running every model in the
@@ -286,21 +345,59 @@ target environment. In SQLMesh, it's instant — just view pointer swaps. This s
 compute cost and eliminates the risk of environment drift.
 """)
 
-        if st.button("Show Environments & Physical Layer", key="demo_envs"):
-            with st.spinner("Reading environments..."):
-                result = demo_virtual_environments()
+    if st.button("Show Environments & Physical Layer", key="demo_envs"):
+        with st.spinner("Reading environments..."):
+            result = demo_virtual_environments()
 
-            st.markdown("**Active environments:**")
-            for env in result["environments"]:
-                st.markdown(f"- `{env}`")
+        st.markdown("**Active environments:**")
+        for env in result["environments"]:
+            st.markdown(f"- `{env}`")
 
-            if result["physical_tables"]:
-                st.markdown("**Physical snapshot tables** (hash-based, shared across environments):")
-                import pandas as pd
-                df = pd.DataFrame(result["physical_tables"])
-                st.dataframe(df, use_container_width=True, hide_index=True)
+        st.markdown("---")
+        st.markdown("#### What SQLMesh creates in PostgreSQL")
+        st.markdown("""
+If you look at this database in DBeaver or `psql`, you'll see several schemas
+that SQLMesh created. Here's what each one is for:
+""")
 
-            st.markdown("""
+        schema_explanations = {
+            "public": ("Default PostgreSQL schema", "Empty — SQLMesh doesn't use it"),
+            "sqlmesh": ("SQLMesh metadata / state store", "Tracks snapshots, environments, intervals, and versions. This is how SQLMesh knows what's deployed and what needs to change."),
+            "sqlmesh__tpch": ("Physical snapshot tables", "The actual data lives here. Tables have hash suffixes (e.g. `tpch__revenue_by_segment__3189498112`) so multiple versions can coexist safely."),
+            "tpch": ("Virtual layer — prod environment", "Contains only **views** that point to the physical snapshot tables. This is what your queries hit. When you promote a change, these view pointers get updated."),
+            "tpch__dev": ("Virtual layer — dev environment", "Same structure as `tpch`, but for the dev environment. Points to the **same physical tables** — no data duplication."),
+        }
+
+        for schema, (role, detail) in schema_explanations.items():
+            st.markdown(f"**`{schema}`** — {role}")
+            st.caption(detail)
+
+        if result.get("schema_info"):
+            st.markdown("**Live object counts from PostgreSQL:**")
+            df = pd.DataFrame(result["schema_info"])
+            st.dataframe(df, use_container_width=True, hide_index=True)
+
+        if result.get("metadata_tables"):
+            st.markdown("**SQLMesh metadata tables** (in `sqlmesh` schema):")
+            for t in result["metadata_tables"]:
+                descriptions = {
+                    "_snapshots": "Stores every model version (SQL hash, schema, kind)",
+                    "_environments": "Maps environment names to their snapshot versions",
+                    "_intervals": "Tracks which time ranges have been processed (for incremental models)",
+                    "_versions": "SQLMesh schema version for migrations",
+                    "_environment_statements": "SQL statements needed to update environment views",
+                    "_auto_restatements": "Tracks automatic data restatement requests",
+                }
+                desc = descriptions.get(t, "")
+                st.markdown(f"- `{t}` — {desc}" if desc else f"- `{t}`")
+
+        if result.get("physical_tables"):
+            st.markdown("---")
+            st.markdown("**Physical snapshot tables** (shared across all environments):")
+            df = pd.DataFrame(result["physical_tables"])
+            st.dataframe(df, use_container_width=True, hide_index=True)
+
+        st.markdown("""
 ```
 Environment "prod"                    Physical Layer
 ┌──────────────────────┐              ┌─────────────────────────────────────────┐
@@ -317,13 +414,21 @@ Environment "dev"                          same physical table!
 Promotion = update the view pointer. Zero data copied.
 ```
 """)
+        st.markdown("""
+**Interview talking point:** *"Those extra schemas aren't clutter — they're SQLMesh's
+secret weapon. The physical/virtual separation is what makes zero-copy environment
+promotion possible. dbt writes directly to target schemas, so every environment
+needs its own full copy of the data."*
+""")
+
+    st.divider()
 
     # --- Feature 4: Incremental by Time Range ---
-    with st.expander("4. Smart Incremental by Time Range", expanded=False):
-        st.info("**dbt** incremental models use `is_incremental()` + manual lookback logic. "
-                "**SQLMesh** manages time ranges automatically with `@start_date` / `@end_date`.")
+    st.subheader("4. Smart Incremental by Time Range")
+    st.info("**dbt** incremental models use `is_incremental()` + manual lookback logic. "
+            "**SQLMesh** manages time ranges automatically with `@start_date` / `@end_date`.")
 
-        st.markdown("""
+    st.markdown("""
 **How it works:**
 - You declare `kind INCREMENTAL_BY_TIME_RANGE(time_column = order_date)`
 - Use `@start_date` and `@end_date` in your WHERE clause
@@ -335,15 +440,15 @@ manually manage lookback windows, handle late-arriving data, and deal with edge 
 SQLMesh handles all of this automatically.
 """)
 
-        if st.button("Show Incremental Model", key="demo_incr"):
-            with st.spinner("Loading..."):
-                result = demo_incremental()
+    if st.button("Show Incremental Model", key="demo_incr"):
+        with st.spinner("Loading..."):
+            result = demo_incremental()
 
-            st.markdown("**Model definition** — notice `@start_date` and `@end_date`:")
-            st.code(result["source_sql"], language="sql")
+        st.markdown("**Model definition** — notice `@start_date` and `@end_date`:")
+        st.code(result["source_sql"], language="sql")
 
-            st.markdown("**vs. the dbt equivalent:**")
-            st.code("""-- dbt incremental model (manual, error-prone)
+        st.markdown("**vs. the dbt equivalent:**")
+        st.code("""-- dbt incremental model (manual, error-prone)
 {{ config(materialized='incremental', unique_key='order_date') }}
 
 SELECT
@@ -359,17 +464,18 @@ FROM {{ ref('stg_orders') }} AS o
 
 GROUP BY o.order_date""", language="sql")
 
-            if result["sample_data"] and "error" not in result["sample_data"][0]:
-                st.markdown("**Sample output:**")
-                import pandas as pd
-                st.dataframe(pd.DataFrame(result["sample_data"]), use_container_width=True, hide_index=True)
+        if result["sample_data"] and "error" not in result["sample_data"][0]:
+            st.markdown("**Sample output:**")
+            st.dataframe(pd.DataFrame(result["sample_data"]), use_container_width=True, hide_index=True)
+
+    st.divider()
 
     # --- Feature 5: Python Models ---
-    with st.expander("5. First-Class Python Models", expanded=False):
-        st.info("**dbt** Python models require Spark or Snowpark (limited DB support). "
-                "**SQLMesh** Python models work on any database, including PostgreSQL.")
+    st.subheader("5. First-Class Python Models")
+    st.info("**dbt** Python models require Spark or Snowpark (limited DB support). "
+            "**SQLMesh** Python models work on any database, including PostgreSQL.")
 
-        st.markdown("""
+    st.markdown("""
 **How it works:**
 - Decorate a Python function with `@model()`
 - Fetch data with `context.fetchdf()`, transform with pandas, return a DataFrame
@@ -381,35 +487,35 @@ statistical calculations, API calls, or complex business logic are easier in Pyt
 SQLMesh makes this a first-class citizen on any database.
 """)
 
-        if st.button("Show Python Model", key="demo_python"):
-            with st.spinner("Loading..."):
-                result = demo_python_model()
+    if st.button("Show Python Model", key="demo_python"):
+        with st.spinner("Loading..."):
+            result = demo_python_model()
 
-            st.markdown("**Python model source:**")
-            st.code(result["source_code"], language="python")
+        st.markdown("**Python model source:**")
+        st.code(result["source_code"], language="python")
 
-            if result["metadata"]:
-                st.markdown(f"**Model:** `{result['metadata']['name']}` "
-                           f"(kind: `{result['metadata']['kind']}`)")
-                st.markdown("**Schema** (declared in the `@model` decorator):")
-                import pandas as pd
-                col_df = pd.DataFrame([
-                    {"column": k, "type": v}
-                    for k, v in result["metadata"]["columns"].items()
-                ])
-                st.dataframe(col_df, use_container_width=True, hide_index=True)
+        if result["metadata"]:
+            st.markdown(f"**Model:** `{result['metadata']['name']}` "
+                       f"(kind: `{result['metadata']['kind']}`)")
+            st.markdown("**Schema** (declared in the `@model` decorator):")
+            col_df = pd.DataFrame([
+                {"column": k, "type": v}
+                for k, v in result["metadata"]["columns"].items()
+            ])
+            st.dataframe(col_df, use_container_width=True, hide_index=True)
 
-            if result["results"] and "error" not in result["results"][0]:
-                st.markdown("**Live results** (computed by the Python model):")
-                import pandas as pd
-                st.dataframe(pd.DataFrame(result["results"]), use_container_width=True, hide_index=True)
+        if result["results"] and "error" not in result["results"][0]:
+            st.markdown("**Live results** (computed by the Python model):")
+            st.dataframe(pd.DataFrame(result["results"]), use_container_width=True, hide_index=True)
+
+    st.divider()
 
     # --- Feature 6: Change Categorization ---
-    with st.expander("6. Automatic Change Categorization", expanded=False):
-        st.info("**dbt** treats every change the same — full rebuild. "
-                "**SQLMesh** automatically categorizes changes to minimize unnecessary work.")
+    st.subheader("6. Automatic Change Categorization")
+    st.info("**dbt** treats every change the same — full rebuild. "
+            "**SQLMesh** automatically categorizes changes to minimize unnecessary work.")
 
-        st.markdown("""
+    st.markdown("""
 **How it works:**
 - When you modify a model, SQLMesh analyzes the change
 - It assigns a category that determines what needs to be recomputed
@@ -417,29 +523,51 @@ SQLMesh makes this a first-class citizen on any database.
 - Metadata-only changes trigger zero recomputation
 """)
 
-        result = demo_change_categories()
-        import pandas as pd
-        cat_df = pd.DataFrame(result["categories"])
-        cat_df = cat_df.rename(columns={
-            "name": "Category",
-            "description": "What it means",
-            "example": "Example",
-            "dbt_equivalent": "dbt behavior",
-        })
-        st.dataframe(cat_df, use_container_width=True, hide_index=True)
+    result = demo_change_categories()
+    cat_df = pd.DataFrame(result["categories"])
+    cat_df = cat_df.rename(columns={
+        "name": "Category",
+        "description": "What it means",
+        "example": "Example",
+        "dbt_equivalent": "dbt behavior",
+    })
+    st.dataframe(cat_df, use_container_width=True, hide_index=True)
 
-        st.markdown("""
+    st.markdown("""
 **Interview talking point:** *"SQLMesh's change categorization is like having a smart CI
 system for your data pipeline. It understands the semantic impact of every change, so you
 never waste compute rebuilding models that weren't affected. dbt rebuilds everything
 downstream regardless — at scale, that's a massive cost difference."*
 """)
 
-# --- Tab 1: Ask a Question ---
-with tab_ask:
-    st.subheader("Natural Language to SQL")
+
+# --- Ask a Question ---
+elif page == "Ask a Question":
+    st.header("Natural Language to SQL")
+    st.info("Type a question in plain English and the AI converts it to SQL using your "
+            "model schema as context, then executes it against PostgreSQL. You can also "
+            "click **Suggest interesting questions** to have the AI analyze your actual "
+            "data and surface non-obvious insights worth exploring.")
+
+    # Suggested questions
+    if st.button("Suggest interesting questions", key="suggest"):
+        with st.spinner("Analyzing your data for interesting questions..."):
+            suggestions = suggest_questions()
+        if suggestions:
+            st.session_state["suggestions"] = suggestions
+
+    if st.session_state.get("suggestions"):
+        st.markdown("**Questions worth exploring** (AI-generated from your actual data):")
+        selected = None
+        for i, q in enumerate(st.session_state["suggestions"]):
+            if st.button(q, key=f"suggestion_{i}"):
+                selected = q
+        if selected:
+            st.session_state["selected_question"] = selected
+
     question = st.text_input(
         "Ask a question about your data:",
+        value=st.session_state.get("selected_question", ""),
         placeholder="e.g. What is total revenue by market segment?",
     )
 
@@ -453,16 +581,20 @@ with tab_ask:
             with st.spinner("Running..."):
                 try:
                     data = execute_query(result["sql"])
-                    import pandas as pd
                     df = pd.DataFrame(data["rows"])
                     st.dataframe(df, use_container_width=True)
                     st.caption(f"{data['row_count']} rows in {data['elapsed_ms']}ms")
                 except Exception as e:
                     st.error(f"Query error: {e}")
 
-# --- Tab 2: Plan Explorer ---
-with tab_plan:
-    st.subheader("Plan Diff Explainer")
+
+# --- Plan Explorer ---
+elif page == "Plan Explorer":
+    st.header("Plan Diff Explainer")
+    st.info("Runs `sqlmesh plan` against an environment and uses AI to explain the "
+            "impact of any pending changes in plain English — what models are affected, "
+            "what data will change, and what risks to watch for. If there are no pending "
+            "changes, it confirms that your environment is up to date.")
     env = st.text_input("Environment:", value="dev")
 
     if st.button("Analyze Plan", key="plan"):
@@ -483,9 +615,14 @@ with tab_plan:
             except Exception as e:
                 st.error(f"Plan error: {e}")
 
-# --- Tab 3: Lineage Explorer ---
-with tab_lineage:
-    st.subheader("Data Lineage")
+
+# --- Lineage Explorer ---
+elif page == "Lineage Explorer":
+    st.header("Data Lineage")
+    st.info("Explore how data flows through your models. **Explain Model Lineage** uses "
+            "AI to describe a model's upstream dependencies in plain English. "
+            "**Trace Column** uses SQLMesh's built-in SQL parser (no AI, no cost) to show "
+            "exactly which source columns feed into any column in any model.")
 
     model_names = [m["name"] for m in info["models"]]
     selected_model = st.selectbox("Select model:", model_names, key="lin_model")
@@ -502,7 +639,6 @@ with tab_lineage:
                     st.error(f"Lineage error: {e}")
 
     with col2:
-        # Column-level lineage
         model_info = next((m for m in info["models"] if m["name"] == selected_model), None)
         if model_info and model_info["columns"]:
             col_names = [c["name"] for c in model_info["columns"]]
@@ -523,7 +659,6 @@ with tab_lineage:
                     except Exception as e:
                         st.error(f"Column lineage error: {e}")
 
-    # Model dependency graph
     with st.expander("Full Dependency Graph", expanded=False):
         graph = get_model_lineage()
         for model, deps in sorted(graph.items()):
@@ -532,9 +667,15 @@ with tab_lineage:
             else:
                 st.text(f"{model} (source)")
 
-# --- Tab 4: Model Generator ---
-with tab_generate:
-    st.subheader("AI Model Generator")
+
+# --- Model Generator ---
+elif page == "Model Generator":
+    st.header("AI Model Generator")
+    st.info("Describe a new SQLMesh model in plain English and the AI generates a "
+            "complete `.sql` file — including the MODEL block, grain, audits, and the "
+            "SELECT query. It uses your existing schema as context so it only references "
+            "tables and columns that actually exist. Review the output and optionally "
+            "save it directly to the project.")
     description = st.text_area(
         "Describe the model you want:",
         placeholder="e.g. Aggregate monthly revenue by region with year-over-year growth",
