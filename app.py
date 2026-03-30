@@ -19,6 +19,7 @@ from agent.features_demo import (
     demo_incremental, demo_python_model, demo_change_categories,
 )
 from agent.question_suggester import suggest_questions
+from agent.query_validator import validate_query
 
 st.set_page_config(page_title="SQLMesh AI Assistant", layout="wide")
 
@@ -166,30 +167,75 @@ directly for metadata — everything flows through the `Context` object.
 
     st.subheader("What each component does")
 
+    CARD_CSS = """
+    <style>
+    .component-card {
+        background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+        border: 1px solid #2a2a4a;
+        border-radius: 10px;
+        padding: 16px 18px;
+        margin-bottom: 10px;
+    }
+    .component-card .comp-name {
+        color: #4ade80;
+        font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+        font-size: 0.9em;
+        background: rgba(74, 222, 128, 0.1);
+        padding: 2px 8px;
+        border-radius: 4px;
+        display: inline-block;
+        margin-bottom: 6px;
+    }
+    .component-card .comp-desc {
+        color: #e2e8f0;
+        font-size: 0.9em;
+        line-height: 1.4;
+    }
+    .section-header {
+        color: #94a3b8;
+        font-size: 0.8em;
+        text-transform: uppercase;
+        letter-spacing: 1.5px;
+        margin-bottom: 12px;
+        padding-bottom: 8px;
+        border-bottom: 1px solid #2a2a4a;
+    }
+    </style>
+    """
+    st.markdown(CARD_CSS, unsafe_allow_html=True)
+
+    def render_card(name: str, desc: str) -> str:
+        return f"""<div class="component-card">
+            <span class="comp-name">{name}</span>
+            <div class="comp-desc">{desc}</div>
+        </div>"""
+
     col1, col2 = st.columns(2)
 
     with col1:
-        st.markdown("""
-**SQLMesh Side**
-- **`config.yaml`** — Defines the database connection (PostgreSQL) and model defaults
-- **`Context` API** — Python object that loads all models, columns, types, dependencies, and lineage in one call
-- **`plan`** — Compares current models vs. deployed state, produces diffs
-- **`fetchdf(sql)`** — Executes SQL and returns a pandas DataFrame
-- **Column lineage engine** — Parses SQL to trace each column back to its source (no LLM needed)
-- **Audits** — Data quality checks (`not_null`, `unique_values`, custom SQL) that run automatically on every plan apply
-""")
+        st.markdown('<div class="section-header">SQLMesh Side</div>', unsafe_allow_html=True)
+        cards = [
+            ("config.yaml", "Defines the database connection (PostgreSQL) and model defaults"),
+            ("Context API", "Python object that loads all models, columns, types, dependencies, and lineage in one call"),
+            ("plan", "Compares current models vs. deployed state, produces diffs with change categorization"),
+            ("fetchdf(sql)", "Executes SQL and returns a pandas DataFrame — no connection management needed"),
+            ("Column lineage engine", "Parses SQL to trace each column back to its source — no LLM needed, zero cost"),
+            ("Audits", "Data quality checks (<code>not_null</code>, <code>unique_values</code>, custom SQL) that run automatically on every plan apply"),
+        ]
+        st.markdown("".join(render_card(n, d) for n, d in cards), unsafe_allow_html=True)
 
     with col2:
-        st.markdown("""
-**AI Agent Side**
-- **`introspection.py`** — Reads SQLMesh Context, formats schema for LLM prompts
-- **`query_generator.py`** — Sends schema + question to Claude, gets back SQL
-- **`executor.py`** — Validates SQL is SELECT-only, runs it, formats results
-- **`lineage.py`** — Column tracing (no LLM) + model lineage explanation (LLM)
-- **`plan_explainer.py`** — Runs `sqlmesh plan`, sends diffs to Claude for plain-English explanation
-- **`model_generator.py`** — Sends schema + description to Claude, gets back a complete `.sql` model file
-- **`llm_logger.py`** — Transparent logging of all LLM calls (prompts, tokens, timing)
-""")
+        st.markdown('<div class="section-header">AI Agent Side</div>', unsafe_allow_html=True)
+        cards = [
+            ("introspection.py", "Reads SQLMesh Context, formats schema for LLM prompts"),
+            ("query_generator.py", "Sends schema + question to Claude, gets back SQL"),
+            ("executor.py", "Validates SQL is SELECT-only, runs it, formats results"),
+            ("lineage.py", "Column tracing (no LLM) + model lineage explanation (LLM)"),
+            ("plan_explainer.py", "Runs <code>sqlmesh plan</code>, sends diffs to Claude for plain-English explanation"),
+            ("model_generator.py", "Sends schema + description to Claude, gets back a complete <code>.sql</code> model file"),
+            ("llm_logger.py", "Transparent logging of all LLM calls — prompts, tokens, and timing"),
+        ]
+        st.markdown("".join(render_card(n, d) for n, d in cards), unsafe_allow_html=True)
 
     st.subheader("Data Quality")
     st.markdown("""
@@ -574,18 +620,63 @@ elif page == "Ask a Question":
     if question:
         with st.spinner("Generating SQL..."):
             result = generate_query(question)
+        st.session_state["last_sql"] = result["sql"]
+        st.session_state["last_question"] = question
 
         st.code(result["sql"], language="sql")
 
-        if st.button("Execute Query", key="exec"):
-            with st.spinner("Running..."):
-                try:
-                    data = execute_query(result["sql"])
-                    df = pd.DataFrame(data["rows"])
-                    st.dataframe(df, use_container_width=True)
-                    st.caption(f"{data['row_count']} rows in {data['elapsed_ms']}ms")
-                except Exception as e:
-                    st.error(f"Query error: {e}")
+        exec_col, validate_col = st.columns(2)
+
+        with exec_col:
+            if st.button("Execute Query", key="exec"):
+                with st.spinner("Running..."):
+                    try:
+                        data = execute_query(result["sql"])
+                        st.session_state["last_results"] = data
+                        df = pd.DataFrame(data["rows"])
+                        st.dataframe(df, use_container_width=True)
+                        st.caption(f"{data['row_count']} rows in {data['elapsed_ms']}ms")
+                    except Exception as e:
+                        st.error(f"Query error: {e}")
+
+        with validate_col:
+            if st.button("Validate Results", key="validate"):
+                with st.spinner("Running validation checks..."):
+                    validation = validate_query(
+                        result["sql"], question
+                    )
+
+                st.markdown("#### Validation Report")
+
+                for check in validation["checks"]:
+                    icon = {"pass": "✅", "warn": "⚠️", "fail": "❌", "info": "ℹ️"}.get(
+                        check["status"], "•"
+                    )
+                    st.markdown(f"{icon} **{check['name']}** — {check['detail']}")
+
+                # Cross-check query
+                cross = validation.get("cross_check")
+                if cross:
+                    st.markdown("---")
+                    st.markdown("#### AI Cross-Check")
+                    st.markdown(f"**What it checks:** {cross.get('what_it_checks', '')}")
+                    st.markdown(f"**How to compare:** {cross.get('how_to_compare', '')}")
+
+                    verification_sql = cross.get("verification_sql", "")
+                    if verification_sql:
+                        st.code(verification_sql, language="sql")
+
+                        if st.button("Run verification query", key="run_cross"):
+                            with st.spinner("Running..."):
+                                try:
+                                    vdata = execute_query(verification_sql)
+                                    vdf = pd.DataFrame(vdata["rows"])
+                                    st.dataframe(vdf, use_container_width=True)
+                                    st.caption(
+                                        f"{vdata['row_count']} rows in {vdata['elapsed_ms']}ms"
+                                    )
+                                except Exception as e:
+                                    st.error(f"Verification query error: {e}")
 
 
 # --- Plan Explorer ---
